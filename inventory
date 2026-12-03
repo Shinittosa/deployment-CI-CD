@@ -1,0 +1,8 @@
+[db_primary]
+host01 ansible_host=192.168.0.128 ansible_user=user
+
+[db_replica]
+host02 ansible_host=192.168.0.131 ansible_user=user
+
+[tg_bot]
+host03 ansible_host=192.168.0.132 ansible_user=user

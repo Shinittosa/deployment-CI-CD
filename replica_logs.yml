@@ -1,0 +1,147 @@
+---
+- name: Make standby replication logs available to the bot
+  hosts: tg_bot
+  become: true
+  vars:
+    standby_host: "{{ groups['db_replica'][0] }}"
+    standby_ip: "{{ hostvars[standby_host].ansible_host }}"
+  tasks:
+    - name: Install the SSH client on the bot host
+      ansible.builtin.apt:
+        name: openssh-client
+        state: present
+
+    - name: Install ACL tools for the log sync account
+      ansible.builtin.apt:
+        name: acl
+        state: present
+
+    - name: Create the bot log directory
+      ansible.builtin.file:
+        path: /var/log/pg-replica
+        state: directory
+        owner: tg_bot
+        mode: "0750"
+
+    - name: Create the log sync key directory
+      ansible.builtin.file:
+        path: /etc/tg-bot-replica
+        state: directory
+        owner: tg_bot
+        mode: "0700"
+
+    - name: Generate the log sync SSH key
+      ansible.builtin.command:
+        argv: [ssh-keygen, -q, -t, ed25519, -N, "", -f, /etc/tg-bot-replica/id_ed25519]
+        creates: /etc/tg-bot-replica/id_ed25519
+      become_user: tg_bot
+
+    - name: Read the log sync public key
+      ansible.builtin.slurp:
+        src: /etc/tg-bot-replica/id_ed25519.pub
+      register: log_sync_public_key
+
+    - name: Read the standby SSH host public key
+      ansible.builtin.slurp:
+        src: /etc/ssh/ssh_host_ed25519_key.pub
+      delegate_to: "{{ standby_host }}"
+      register: standby_host_key
+
+    - name: Pin the standby SSH host key
+      ansible.builtin.copy:
+        dest: /etc/tg-bot-replica/known_hosts
+        mode: "0644"
+        content: |
+          {{ standby_ip }} {{ (standby_host_key.content | b64decode).split()[:2] | join(' ') }}
+
+    - name: Install the standby log reader
+      ansible.builtin.copy:
+        dest: /usr/local/bin/tg-bot-read-replication-log
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          exec awk '/LOG:  (started streaming WAL from primary|replication terminated by primary server|database system is ready to accept read-only connections|database system is shut down)/' /var/log/postgresql/postgresql-18-main.log
+      delegate_to: "{{ standby_host }}"
+
+    - name: Create the standby SSH key directory
+      ansible.builtin.file:
+        path: /var/lib/postgresql/.ssh
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+      delegate_to: "{{ standby_host }}"
+
+    - name: Authorize only the standby log reader for the bot key
+      ansible.builtin.blockinfile:
+        path: /var/lib/postgresql/.ssh/authorized_keys
+        create: true
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        marker: "# {mark} ANSIBLE BOT REPLICA LOG KEY"
+        block: >-
+          restrict,from="{{ hostvars[inventory_hostname].ansible_host }}",command="/usr/local/bin/tg-bot-read-replication-log"
+          {{ (log_sync_public_key.content | b64decode).split()[:2] | join(' ') }}
+      delegate_to: "{{ standby_host }}"
+
+    - name: Install the bot log sync script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/tg-bot-sync-replication-log
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          set -eu
+          temporary_log=$(mktemp /var/log/pg-replica/.postgresql.XXXXXX)
+          trap 'rm -f -- "$temporary_log"' EXIT
+          ssh -T -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/tg-bot-replica/known_hosts \
+            -i /etc/tg-bot-replica/id_ed25519 postgres@{{ standby_ip }} > "$temporary_log"
+          mv -f -- "$temporary_log" /var/log/pg-replica/postgresql.log
+
+    - name: Install the bot log sync service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/tg-bot-replication-log.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Copy PostgreSQL standby replication events for the bot
+
+          [Service]
+          Type=oneshot
+          User=tg_bot
+          ExecStart=/usr/local/bin/tg-bot-sync-replication-log
+          TimeoutStartSec=15
+
+    - name: Install the bot log sync timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/tg-bot-replication-log.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Refresh PostgreSQL standby replication events every 30 seconds
+
+          [Timer]
+          OnActiveSec=30s
+          OnUnitActiveSec=30s
+          AccuracySec=1s
+
+          [Install]
+          WantedBy=timers.target
+      register: log_timer_unit
+
+    - name: Verify the initial standby log sync
+      ansible.builtin.systemd_service:
+        name: tg-bot-replication-log.service
+        daemon_reload: true
+        state: started
+
+    - name: Enable the scheduled standby log sync
+      ansible.builtin.systemd_service:
+        name: tg-bot-replication-log.timer
+        enabled: true
+        state: "{{ 'restarted' if log_timer_unit.changed else 'started' }}"

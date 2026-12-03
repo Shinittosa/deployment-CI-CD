@@ -1,0 +1,298 @@
+- name: Configure primary PostgreSQL
+  hosts: db_primary
+  become: true
+  tasks:
+    - name: Install PostgreSQL and ACL tools on the primary
+      ansible.builtin.apt:
+        name: [postgresql-18, acl, python3-psycopg2]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+
+    - name: Create the database roles
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ item.name }}"
+        password: "{{ item.password }}"
+        role_attr_flags: "{{ item.flags }}"
+      environment:
+        PGOPTIONS: "-c password_encryption=scram-sha-256"
+      loop:
+        - name: replicator
+          password: "{{ replication_password }}"
+          flags: LOGIN,REPLICATION
+        - name: bot_app
+          password: "{{ bot_db_password }}"
+          flags: LOGIN
+      no_log: true
+
+    - name: Check whether the bot database exists
+      become_user: postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT 1 FROM pg_database WHERE datname = 'bot_data'"
+      register: bot_database
+      changed_when: false
+
+    - name: Create the bot database
+      become_user: postgres
+      ansible.builtin.command: createdb bot_data
+      when: bot_database.stdout == ""
+
+
+    - name: Check for the bot tables
+      become_user: postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -d
+          - bot_data
+          - -Atc
+          - "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('emails', 'phones')"
+      register: bot_tables
+      changed_when: false
+
+    - name: Import the bot schema
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: psql -X -v ON_ERROR_STOP=1 --single-transaction -d bot_data -f -
+        stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/DB/init.sql') }}"
+      when: bot_tables.stdout != "2"
+
+    - name: Grant the bot access to its tables and sequences
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: bot_data
+        schema: public
+        type: "{{ item.object_type }}"
+        objs: "{{ item.objects }}"
+        privs: "{{ item.privileges }}"
+        roles: bot_app
+      loop:
+        - object_type: table
+          objects: emails,phones
+          privileges: SELECT,INSERT
+        - object_type: sequence
+          objects: emails_id_seq,phones_id_seq
+          privileges: USAGE
+
+    - name: Configure PostgreSQL listen address
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/18/main/postgresql.conf
+        regexp: '^\s*#?\s*listen_addresses\s*='
+        line: "listen_addresses = 'localhost,192.168.0.128'"
+      notify: Restart primary PostgreSQL
+    - name: Allow replication from the standby host
+      ansible.builtin.blockinfile:
+        path: /etc/postgresql/18/main/pg_hba.conf
+        marker: "# {mark} ANSIBLE REPLICATION"
+        block: |
+          host replication replicator {{ hostvars[groups['db_replica'][0]].ansible_host }}/32 scram-sha-256
+      notify: Restart primary PostgreSQL
+
+    - name: Allow database access from the bot host
+      ansible.builtin.blockinfile:
+        path: /etc/postgresql/18/main/pg_hba.conf
+        marker: "# {mark} ANSIBLE BOT DATABASE ACCESS"
+        block: |
+          host bot_data bot_app {{ hostvars[groups['tg_bot'][0]].ansible_host }}/32 scram-sha-256
+      notify: Restart primary PostgreSQL
+
+  handlers:
+    - name: Restart primary PostgreSQL
+      ansible.builtin.systemd_service:
+        name: postgresql@18-main
+        state: restarted
+
+- name: Prepare standby PostgreSQL
+  hosts: db_replica
+  become: true
+  tasks:
+    - name: Install PostgreSQL and ACL tools on the standby
+      ansible.builtin.apt:
+        name:
+          - postgresql-18
+          - acl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Write the replication password file
+      ansible.builtin.copy:
+        dest: /var/lib/postgresql/.pgpass-replication
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        content: |
+          192.168.0.128:5432:replication:replicator:{{ replication_password | replace('\\', '\\\\') | replace(':', '\\:') }}
+      no_log: true
+
+    - name: Copy the primary database to the standby
+      become_user: postgres
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          staging=$(mktemp -d /var/lib/postgresql/18/.basebackup.XXXXXX)
+          trap 'rm -rf -- "$staging"' EXIT
+          pg_basebackup \
+            --dbname="host=192.168.0.128 port=5432 user=replicator passfile=/var/lib/postgresql/.pgpass-replication connect_timeout=10" \
+            --pgdata="$staging" --write-recovery-conf --no-password
+          mv -T -- "$staging" /var/lib/postgresql/18/replica-data
+        executable: /bin/bash
+        creates: /var/lib/postgresql/18/replica-data/standby.signal
+
+    - name: Check that the copied cluster is a standby
+      ansible.builtin.stat:
+        path: /var/lib/postgresql/18/replica-data/standby.signal
+      register: standby_signal
+
+    - name: Require a standby signal before switching PostgreSQL
+      ansible.builtin.assert:
+        that: standby_signal.stat.isreg | default(false)
+
+    - name: Point PostgreSQL at the replicated data
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/18/main/postgresql.conf
+        regexp: '^\s*data_directory\s*='
+        line: "data_directory = '/var/lib/postgresql/18/replica-data'"
+      notify: Restart standby PostgreSQL
+
+    - name: Apply the standby configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the standby PostgreSQL service
+      ansible.builtin.systemd_service:
+        name: postgresql@18-main
+        enabled: true
+        state: started
+
+    - name: Verify that the standby is streaming
+      become_user: postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -d
+          - bot_data
+          - -Atc
+          - "SELECT status FROM pg_stat_wal_receiver WHERE pg_is_in_recovery()"
+      register: standby_status
+      changed_when: false
+      until: standby_status.stdout | default('') == 'streaming'
+      retries: 12
+      delay: 5
+
+  handlers:
+    - name: Restart standby PostgreSQL
+      ansible.builtin.systemd_service:
+        name: postgresql@18-main
+        state: restarted
+
+- name: Deploy the Telegram bot
+  hosts: tg_bot
+  become: true
+  vars:
+    database_host: "{{ hostvars[groups['db_primary'][0]].ansible_host }}"
+  tasks:
+    - name: Install Git and Python
+      ansible.builtin.apt:
+        name: [git, python3, python3-venv, python3-packaging]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the bot service account
+      ansible.builtin.user:
+        name: tg_bot
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Create the application directory
+      ansible.builtin.file:
+        path: /opt/tg-bot
+        state: directory
+        mode: "0755"
+
+    - name: Download the bot source from GitHub
+      ansible.builtin.git:
+        repo: https://github.com/Shinittosa/deployment-CI-CD.git
+        version: "{{ bot_source_ref | default('docker') }}"
+        dest: /opt/tg-bot/source
+      notify: Restart Telegram bot
+
+    - name: Install bot dependencies in a virtual environment
+      ansible.builtin.pip:
+        requirements: /opt/tg-bot/source/bot/requirements.txt
+        virtualenv: /opt/tg-bot/venv
+        virtualenv_command: python3 -m venv
+      notify: Restart Telegram bot
+
+    - name: Create the bot log file
+      ansible.builtin.file:
+        path: /opt/tg-bot/source/bot/bot.log
+        state: touch
+        owner: tg_bot
+        mode: "0640"
+        access_time: preserve
+        modification_time: preserve
+
+    - name: Write the bot environment file
+      ansible.builtin.copy:
+        dest: /etc/tg-bot.env
+        mode: "0600"
+        content: |
+          TOKEN={{ telegram_bot_token | to_json }}
+          DB_HOST={{ database_host | to_json }}
+          DB_PORT=5432
+          DB_DATABASE=bot_data
+          DB_USER=bot_app
+          DB_PASSWORD={{ bot_db_password | to_json }}
+      no_log: true
+      notify: Restart Telegram bot
+
+    - name: Install the Telegram bot service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/tg-bot.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Telegram bot
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=tg_bot
+          WorkingDirectory=/opt/tg-bot/source/bot
+          EnvironmentFile=/etc/tg-bot.env
+          ExecStart=/opt/tg-bot/venv/bin/python /opt/tg-bot/source/bot/bot.py
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Telegram bot
+
+    - name: Apply the Telegram bot configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start the Telegram bot
+      ansible.builtin.systemd_service:
+        name: tg-bot.service
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart Telegram bot
+      ansible.builtin.systemd_service:
+        name: tg-bot.service
+        daemon_reload: true
+        state: restarted
+
+- name: Configure standby log delivery
+  ansible.builtin.import_playbook: replica_logs.yml
